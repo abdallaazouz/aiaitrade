@@ -1394,7 +1394,7 @@ def build_forecast(raw, pair):
                 "scenario_prob": scenario_p, "scenario": scenario,
                 "gbdt_status": gbdt_status, "dl_status": dl_status,
                 "training": training,
-                "feature_ts": int(bars["ts"].iloc[-1]),
+                "feature_ts": int(bars["ts"].iloc[-1]) + tf * INTERVAL,
                 "feature_price": float(bars["close"].iloc[-1]),
             }
             candles_3.append(item)
@@ -1589,8 +1589,8 @@ def save_all_3candle_predictions(fc):
         if feature_ts <= saved_features.get((tf, step), -1):
             continue
         direction = "صعود" if p_up >= 0.5 else "هبوط"
-        start_ts = feature_ts + (tf - 1 + (step - 1) * tf) * INTERVAL
-        end_ts = feature_ts + (tf - 1 + step * tf) * INTERVAL
+        start_ts = feature_ts + (step - 1) * tf * INTERVAL
+        end_ts = feature_ts + step * tf * INTERVAL
         try:
             cur = c.execute("""
                 INSERT OR IGNORE INTO predictions(
@@ -1800,8 +1800,12 @@ def enqueue_training(raw, pair, force=False):
                     previous_ts = int(model_path.stat().st_mtime) if model_path.exists() else 0
                     last_train_ts[k] = previous_ts
                 new_data = previous_ts is None or latest_ts - previous_ts >= RETRAIN_NEW_CANDLES * INTERVAL
+                training_record_missing = training_record is None
+                if training_record_missing:
+                    model_missing = True
+                    new_data = True
 
-                if not (force or new_data or dl_needs_training):
+                if not (force or new_data or dl_needs_training or model_missing or training_record_missing):
                     continue
 
                 training_jobs.add(k)
@@ -1832,6 +1836,10 @@ def push_to_cloud(raw, pair, max_ts, gaps, status_text):
         preds = list(pending_sheet_preds)
         pending_sheet_preds.clear()
         logs = list(logs_buffer)
+    with training_lock:
+        active_training_copy = active_training
+        queued_jobs = len(training_jobs)
+        pair_backlog_copy = sum(len(items) for items in pair_training_backlog.values())
     tail = [{"ts": int(r.ts), "close": float(r.close)} for r in raw.tail(50).itertuples()] if raw is not None and not raw.empty else []
     forecast = pair_forecasts.get(pair, {"ok": False, "note": "في انتظار أول توقع"})
     fc_send = {k: v for k, v in forecast.items() if k != "all_items"} if forecast and forecast.get("ok") else forecast
@@ -1844,6 +1852,14 @@ def push_to_cloud(raw, pair, max_ts, gaps, status_text):
         "gaps": gaps,
         "forecast": fc_send,
         "stats": prediction_stats(pair),
+        "training_status": {
+            "active": (
+                f"{active_training_copy[0]} | {active_training_copy[1]}د ش{active_training_copy[2]}"
+                if active_training_copy else None
+            ),
+            "jobs": queued_jobs,
+            "backlog": pair_backlog_copy,
+        },
         "tg_status": {
             "info": tg_last_info.get(pair, "لم يتم الإرسال بعد"),
             "cooldown_sec": cd_left,
@@ -1979,7 +1995,12 @@ if __name__ == "__main__":
                         active_pairs = clean_pairs
                         add_log(f"تحديث الأزواج النشطة: {', '.join(active_pairs)}")
                 if cmd.get("train_now"):
-                    for pair in active_pairs:
+                    requested_pair = cmd.get("pair")
+                    train_pairs = (
+                        [requested_pair] if requested_pair in active_pairs
+                        else list(active_pairs)
+                    )
+                    for pair in train_pairs:
                         enqueue_training(read_candles(c, pair), pair, force=True)
 
             if datetime.now(CAIRO_TZ).weekday() in (5, 6):
