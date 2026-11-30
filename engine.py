@@ -186,7 +186,6 @@ DEFAULT_TG_CONFIG = {
     "cooldown_min": 60,
     "candles": ["5_1", "5_2", "5_3"],
     "agreement_mode": "all",
-    "min_agreement": 75,
     "require_scenario": True,
     "scenario_min_conf": 55,
 }
@@ -1499,13 +1498,12 @@ def maybe_send_telegram(fc, raw):
     common_dir = "صعود" if up_count >= down_count else "هبوط"
     agreement_pct = round(100.0 * max(up_count, down_count) / len(chosen))
     agreement_mode = str(config.get("agreement_mode", "all")).lower()
-    min_agreement = int(config.get("min_agreement", 75))
     if agreement_mode == "all" and agreement_pct < 100:
         summary = " | ".join(f"{it['tf']}د-ش{it['step']}:{it['direction']}" for it in chosen)
         tg_last_info[pair] = f"لا يوجد توافق كامل بعد ({summary})"
         return
-    if agreement_pct < min_agreement:
-        tg_last_info[pair] = f"الاتفاق {agreement_pct}% أقل من الحد المطلوب {min_agreement}%"
+    if agreement_mode == "majority" and agreement_pct <= 50:
+        tg_last_info[pair] = f"لا توجد أغلبية اتجاه واضحة ({agreement_pct}% اتفاق)"
         return
     if common_dir not in ("صعود", "هبوط"):
         tg_last_info[pair] = "الشمعات المعلمة في حالة حياد"
