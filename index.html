@@ -286,6 +286,25 @@
       </div>
 
       <div class="row">
+        <span class="muted">وضع اتفاق الاتجاه:</span>
+        <select id="tgAgreementMode">
+          <option value="all">اتفاق كامل</option>
+          <option value="majority">أغلبية قابلة للحد الأدنى</option>
+        </select>
+        <span class="muted">حد الاتفاق (%):</span>
+        <input id="tgMinAgreement" type="number" value="75" min="50" max="100" style="width:76px;" />
+      </div>
+
+      <label class="row" style="cursor:pointer;">
+        <input id="tgRequireScenario" type="checkbox" checked style="width:18px;height:18px; accent-color:var(--cyan);" />
+        <span>اشتراط سيناريو تاريخي معاكس للضجيج</span>
+      </label>
+      <div class="row">
+        <span class="muted">حد ثقة السيناريو (%):</span>
+        <input id="tgScenarioMinConf" type="number" value="55" min="50" max="90" style="width:76px;" />
+      </div>
+
+      <div class="row">
         <button class="tg" onclick="saveTgConfig()">💾 حفظ إعدادات التليجرام</button>
         <button class="secondary" onclick="sendCommand({pair: pairSelect.value, test_telegram: true})">🔔 اختبار الاتصال بالتليجرام</button>
       </div>
@@ -614,6 +633,10 @@
       enabled: document.getElementById("tgEnabled").checked,
       min_conf: Number(document.getElementById("tgMinConf").value || 62),
       cooldown_min: Number(document.getElementById("tgCooldownMin").value || 0),
+      agreement_mode: document.getElementById("tgAgreementMode").value,
+      min_agreement: Number(document.getElementById("tgMinAgreement").value || 75),
+      require_scenario: document.getElementById("tgRequireScenario").checked,
+      scenario_min_conf: Number(document.getElementById("tgScenarioMinConf").value || 55),
       candles
     };
     try {
@@ -632,11 +655,17 @@
   function loadTelegramConfig(pair, configs) {
     const config = (configs || {})[pair] || {
       enabled: false, min_conf: 62, cooldown_min: 60,
+      agreement_mode: "all", min_agreement: 75,
+      require_scenario: true, scenario_min_conf: 55,
       candles: ["5_1", "5_2", "5_3"]
     };
     document.getElementById("tgEnabled").checked = Boolean(config.enabled);
     document.getElementById("tgMinConf").value = config.min_conf ?? 62;
     document.getElementById("tgCooldownMin").value = config.cooldown_min ?? 60;
+    document.getElementById("tgAgreementMode").value = config.agreement_mode ?? "all";
+    document.getElementById("tgMinAgreement").value = config.min_agreement ?? 75;
+    document.getElementById("tgRequireScenario").checked = config.require_scenario !== false;
+    document.getElementById("tgScenarioMinConf").value = config.scenario_min_conf ?? 55;
     const set = new Set(config.candles || []);
     document.querySelectorAll(".tg-candle-cb").forEach(cb => cb.checked = set.has(cb.value));
     tgLoadedPair = pair;
@@ -744,6 +773,9 @@
           const dlTrainingTxt = training && training.dl_status === "trained"
             ? `GRU: ${training.dl_training_rows.toLocaleString()} تسلسل • BA اختبار ${dlScore === null ? "—" : (dlScore * 100).toFixed(1) + "%"}`
             : `GRU: ${dlStatusLabel[(training && training.dl_status) || "pending"] || "بانتظار التدريب"}`;
+          const scenarioPct = c.scenario_prob === null || c.scenario_prob === undefined
+            ? "—"
+            : pctStr(c.scenario_prob);
           return `
             <div class="candle-box ${bCls}">
               <div class="candle-top">
@@ -754,6 +786,7 @@
               <div class="experts-row">
                 <span class="exp-chip" title="${c.gbdt_status || "غير مدرب"}">GBDT ${c.gbdt_prob === null || c.gbdt_prob === undefined ? (c.gbdt_status || "غير مدرب") : pctStr(c.gbdt_prob)}</span>
                 <span class="exp-chip" title="${c.dl_status || "غير مدرب"}">عميق ${c.dl_prob === null || c.dl_prob === undefined ? (c.dl_status || "غير مدرب") : pctStr(c.dl_prob)}</span>
+                <span class="exp-chip" title="سناريو إرجاعات تاريخية من شموع مكتملة">سيناريو ${scenarioPct}</span>
                 <span class="exp-chip" style="margin-right:auto;color:#93c5fd;">${accTxt}</span>
                 <span class="exp-chip" title="معلومات التدريب">${trainingTxt}</span>
                 <span class="exp-chip" title="${c.dl_status || "غير مدرب"}">${dlTrainingTxt}</span>
