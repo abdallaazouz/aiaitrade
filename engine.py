@@ -99,6 +99,7 @@ MODEL_DIR.mkdir(parents=True, exist_ok=True)
 LOCAL_DB = DATA_DIR / "iq_ai_data.sqlite3"
 
 INTERVAL = 60
+LIVE_DATA_MAX_STALE_SEC = 90
 MAX_CANDLES_IN_MEMORY = 40000
 MAX_TIMEFRAME_CANDLES = 1000
 SEQUENCE_LENGTH = 64
@@ -1313,10 +1314,10 @@ def build_forecast(raw, pair):
     now_ts = int(time.time())
     latest_closed_ts = int(raw.iloc[-1]["ts"])
     freshness_sec = max(0, now_ts - (latest_closed_ts + INTERVAL))
-    if freshness_sec > 10 * INTERVAL:
+    if freshness_sec > LIVE_DATA_MAX_STALE_SEC:
         return {
             "ok": False,
-            "note": "بيانات السوق متأخرة أكثر من 10 دقائق",
+            "note": f"بيانات السوق متأخرة أكثر من {LIVE_DATA_MAX_STALE_SEC} ثانية",
             "freshness_sec": freshness_sec,
             "latest_closed_ts": latest_closed_ts,
         }
@@ -1404,6 +1405,7 @@ def build_forecast(raw, pair):
                 "gbdt_status": gbdt_status, "dl_status": dl_status,
                 "training": training,
                 "feature_ts": int(bars["ts"].iloc[-1]) + tf * INTERVAL,
+                "target_ts": int(bars["ts"].iloc[-1]) + tf * INTERVAL + step * tf * INTERVAL,
                 "feature_price": float(bars["close"].iloc[-1]),
             }
             candles_3.append(item)
@@ -1478,7 +1480,7 @@ def maybe_send_telegram(fc, raw):
         return
     pair = fc["pair"]
     freshness_sec = int(fc.get("freshness_sec", 0) or 0)
-    if freshness_sec > 5 * INTERVAL:
+    if freshness_sec > LIVE_DATA_MAX_STALE_SEC:
         tg_last_info[pair] = f"رفض الإشعار: آخر بيانات مكتملة متأخرة {freshness_sec // 60} دقائق"
         return
     config = pair_telegram_config(pair)
@@ -1559,11 +1561,22 @@ def maybe_send_telegram(fc, raw):
     wait_min = int(user_cd) if user_cd > 0 else est_min
 
     labels = "، ".join(f"{it['tf']}د-ش{it['step']}" for it in chosen)
+    latest_closed = int(fc.get("latest_closed_ts", time.time()))
+    predicted_at = datetime.fromtimestamp(latest_closed + INTERVAL, CAIRO_TZ).strftime("%H:%M")
+    target_times = []
+    for it in chosen:
+        absolute_ts = int(it.get("target_ts") or (
+            latest_closed + it["offset_min"] * INTERVAL
+        ))
+        target_times.append(datetime.fromtimestamp(absolute_ts, CAIRO_TZ).strftime("%H:%M"))
+    target_txt = "، ".join(sorted(set(target_times)))
     msg = (
         f"📊 إشارة تداول\n"
         f"العملة: {pair}\n"
+        f"وقت أساس التوقع: {predicted_at} بتوقيت القاهرة\n"
         f"الاتجاه المتوقع: {common_dir}\n"
         f"المدة المتوقعة لحركة {common_dir}: {dur_txt}\n"
+        f"أفق الإشارة: حتى {target_txt}\n"
         f"توافق الشمعات ({len(chosen)}): {labels}\n"
         f"اتفاق الاتجاه: {agreement_pct}% ({up_count} صعود / {down_count} هبوط)\n"
         f"أقل نسبة ثقة: {min_c_pct}%\n"
