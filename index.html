@@ -289,10 +289,8 @@
         <span class="muted">وضع اتفاق الاتجاه:</span>
         <select id="tgAgreementMode">
           <option value="all">اتفاق كامل</option>
-          <option value="majority">أغلبية قابلة للحد الأدنى</option>
+          <option value="majority">أغلبية</option>
         </select>
-        <span class="muted">حد الاتفاق (%):</span>
-        <input id="tgMinAgreement" type="number" value="75" min="50" max="100" style="width:76px;" />
       </div>
 
       <label class="row" style="cursor:pointer;">
@@ -413,7 +411,7 @@
 </div>
 
 <script>
-  const APPS_SCRIPT_URL = "https://script.google.com/macros/s/AKfycbxt1HInxxfLM3uqdGv1d-Lw-VFzkZGtSgRDTbqaexLKRdVJ-qqdfRTgneQLz3ank00PWQ/exec";
+  const APPS_SCRIPT_URL = "https://script.google.com/macros/s/AKfycbz_V3q0LpMefOcEeDRsefURI86GIKNhKZNYnCqQ9JF28XlHm_C0VlwDfsSqARYMOFjdew/exec";
   const FOREX_PAIRS = ["EURUSD", "GBPUSD", "USDJPY", "USDCHF", "USDCAD", "AUDUSD", "NZDUSD", "EURJPY", "EURGBP", "GBPJPY"];
   const TIMEFRAME_GROUPS = [
     { tf: 5,  title: "⏱️ فريم 5 دقائق",  items: [["5_1","شمعة 1 (+5د)"],["5_2","شمعة 2 (+10د)"],["5_3","شمعة 3 (+15د)"]] },
@@ -627,16 +625,21 @@
     } catch (error) { alert("خطأ: " + error.message); }
   }
 
+  function clampTgNumber(value, minimum, maximum, fallback) {
+    const number = Number(value);
+    if (!Number.isFinite(number)) return fallback;
+    return Math.min(maximum, Math.max(minimum, number));
+  }
+
   async function saveTgConfig() {
     const candles = [...document.querySelectorAll(".tg-candle-cb:checked")].map(el => el.value);
     const tg_config = {
       enabled: document.getElementById("tgEnabled").checked,
-      min_conf: Number(document.getElementById("tgMinConf").value || 62),
-      cooldown_min: Number(document.getElementById("tgCooldownMin").value || 0),
+      min_conf: clampTgNumber(document.getElementById("tgMinConf").value, 50, 99, 62),
+      cooldown_min: clampTgNumber(document.getElementById("tgCooldownMin").value, 0, 1440, 60),
       agreement_mode: document.getElementById("tgAgreementMode").value,
-      min_agreement: Number(document.getElementById("tgMinAgreement").value || 75),
       require_scenario: document.getElementById("tgRequireScenario").checked,
-      scenario_min_conf: Number(document.getElementById("tgScenarioMinConf").value || 55),
+      scenario_min_conf: clampTgNumber(document.getElementById("tgScenarioMinConf").value, 50, 90, 55),
       candles
     };
     try {
@@ -647,7 +650,7 @@
           lastState.tg_configs[pairSelect.value] = tg_config;
         }
         tgLoadedPair = pairSelect.value;
-        alert(`تم حفظ إعدادات ${pairSelect.value} (${candles.length} شمعة | انتظار ${tg_config.cooldown_min || "تلقائي"} د).`);
+        alert(`تم حفظ إعدادات ${pairSelect.value} (${candles.length} شمعة | انتظار ${tg_config.cooldown_min || "تلقائي"} د | سيناريو ${tg_config.require_scenario ? tg_config.scenario_min_conf + "%" : "معطّل"}).`);
       }
     } catch (error) { alert("خطأ: " + error.message); }
   }
@@ -655,7 +658,7 @@
   function loadTelegramConfig(pair, configs) {
     const config = (configs || {})[pair] || {
       enabled: false, min_conf: 62, cooldown_min: 60,
-      agreement_mode: "all", min_agreement: 75,
+      agreement_mode: "all",
       require_scenario: true, scenario_min_conf: 55,
       candles: ["5_1", "5_2", "5_3"]
     };
@@ -663,7 +666,6 @@
     document.getElementById("tgMinConf").value = config.min_conf ?? 62;
     document.getElementById("tgCooldownMin").value = config.cooldown_min ?? 60;
     document.getElementById("tgAgreementMode").value = config.agreement_mode ?? "all";
-    document.getElementById("tgMinAgreement").value = config.min_agreement ?? 75;
     document.getElementById("tgRequireScenario").checked = config.require_scenario !== false;
     document.getElementById("tgScenarioMinConf").value = config.scenario_min_conf ?? 55;
     const set = new Set(config.candles || []);
