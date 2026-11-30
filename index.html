@@ -334,7 +334,7 @@
             </optgroup>
           </select>
           <button class="secondary" onclick="sendCommand({pair: pairSelect.value})">تطبيق</button>
-          <button onclick="sendCommand({train_now: true})">⚡ تدريب وتصحيح الـ 12 نموذج</button>
+          <button onclick="sendCommand({train_now: true, pair: pairSelect.value})">⚡ تدريب وتصحيح الـ 12 نموذج للزوج الظاهر</button>
           <button class="danger" onclick="sendCommand({stop: true})">⏹ إيقاف</button>
         </div>
 
@@ -713,6 +713,14 @@
 
     const fc = pairState.forecast;
     document.getElementById("stStatus").textContent = pairState.engine_status || s.engine_status || "—";
+    const trainingStatus = pairState.training_status || {};
+    const trainingActive = trainingStatus.active;
+    const trainingJobs = Number(trainingStatus.jobs || 0);
+    const trainingBacklog = Number(trainingStatus.backlog || 0);
+    document.getElementById("stStatus").title =
+      trainingActive
+        ? `تدريب نشط: ${trainingActive} • مهام نشطة/منتظرة ${trainingJobs} • خلفية ${trainingBacklog}`
+        : `لا يوجد تدريب نشط • مهام نشطة/منتظرة ${trainingJobs} • خلفية ${trainingBacklog}`;
     document.getElementById("stPair").textContent = `${pairSelect.value} ${fc && fc.ref_price ? "• " + fc.ref_price : ""}`;
     document.getElementById("stCandles").textContent = `${(pairState.candle_count || 0).toLocaleString()} (فجوات ${pairState.gaps ?? 0})`;
     document.getElementById("stLastCandle").textContent = pairState.last_candle_str || "—";
