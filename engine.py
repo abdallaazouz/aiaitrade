@@ -92,7 +92,7 @@ FOREX_PAIRS = frozenset({
 DEFAULT_PAIR = os.environ.get("DEFAULT_PAIR", "EURUSD").strip().upper()
 
 DATA_DIR = Path("data")
-MODEL_VERSION = "v9-full-history"
+MODEL_VERSION = "v10-scenario-ensemble"
 MODEL_DIR = DATA_DIR / "models_v9"
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 MODEL_DIR.mkdir(parents=True, exist_ok=True)
@@ -180,7 +180,16 @@ gbdt_models, dl_models = {}, {}
 last_mistake_retrain, last_retrain_ts = {}, {}
 last_train_ts = {}
 
-DEFAULT_TG_CONFIG = {"enabled": False, "min_conf": 62, "cooldown_min": 60, "candles": ["5_1", "5_2", "5_3"]}
+DEFAULT_TG_CONFIG = {
+    "enabled": False,
+    "min_conf": 62,
+    "cooldown_min": 60,
+    "candles": ["5_1", "5_2", "5_3"],
+    "agreement_mode": "all",
+    "min_agreement": 75,
+    "require_scenario": True,
+    "scenario_min_conf": 55,
+}
 tg_configs = {}
 tg_cooldown_until = {}
 tg_last_info = {}
@@ -335,6 +344,7 @@ def db_connect():
                             start_ts INTEGER, end_ts INTEGER, start_price REAL,
                             prob_up REAL, prob_down REAL,
                             pat_prob REAL, stat_prob REAL, gbdt_prob REAL, dl_prob REAL, kronos_prob REAL,
+                            scenario_prob REAL,
                             duration_est INTEGER, duration_lo INTEGER, duration_hi INTEGER,
                             duration_confidence REAL, feature_ts INTEGER,
                             model_name TEXT, model_version TEXT,
@@ -349,6 +359,7 @@ def db_connect():
                         ("start_ts", "INTEGER"), ("end_ts", "INTEGER"), ("start_price", "REAL"),
                         ("pat_prob", "REAL"), ("stat_prob", "REAL"), ("gbdt_prob", "REAL"),
                         ("dl_prob", "REAL"), ("kronos_prob", "REAL"),
+                        ("scenario_prob", "REAL"),
                         ("feature_ts", "INTEGER"),
                     ]:
                         if col_name not in cols:
@@ -737,6 +748,47 @@ def statistical_geo_probs(raw: pd.DataFrame, tf: int):
         out[s] = float(sp_stats.norm.cdf(np.clip(z_pred * 1.4, -2.5, 2.5)))
     return out
 
+
+def historical_scenario_probs(raw: pd.DataFrame, pair: str, tf: int, step: int, paths: int = 2000):
+    """Historical block bootstrap for the 12 forecast targets.
+
+    It is a scenario check, not a standalone trade prediction. It uses only
+    completed timeframe bars and a reproducible return pool.
+    """
+    if raw is None or raw.empty:
+        return {"prob_up": 0.5, "edge": 0.0, "median_ret": 0.0,
+                "p10_ret": 0.0, "p90_ret": 0.0, "paths": 0}
+    bars = closed_timeframe_bars(raw, tf, limit=MAX_TIMEFRAME_CANDLES)
+    if bars is None or len(bars) < 50:
+        return {"prob_up": 0.5, "edge": 0.0, "median_ret": 0.0,
+                "p10_ret": 0.0, "p90_ret": 0.0, "paths": 0}
+    closes = bars["close"].to_numpy(dtype=float)
+    if len(closes) < 2:
+        return {"prob_up": 0.5, "edge": 0.0, "median_ret": 0.0,
+                "p10_ret": 0.0, "p90_ret": 0.0, "paths": 0}
+    log_returns = np.diff(np.log(np.maximum(closes, 1e-9)))
+    log_returns = log_returns[np.isfinite(log_returns)]
+    if len(log_returns) < 30:
+        return {"prob_up": 0.5, "edge": 0.0, "median_ret": 0.0,
+                "p10_ret": 0.0, "p90_ret": 0.0, "paths": 0}
+
+    horizon = int(step)
+    seed_text = f"{pair}-{tf}-{step}-{int(bars['ts'].iloc[-1])}"
+    seed = sum((i + 1) * ord(ch) for i, ch in enumerate(seed_text)) % (2 ** 32)
+    rng = np.random.default_rng(seed)
+    drawn = rng.choice(log_returns, size=(int(paths), horizon), replace=True)
+    future_rets = np.exp(np.sum(drawn, axis=1)) - 1.0
+    prob_up = float(np.mean(future_rets > 0))
+    prob_up = float(np.clip(prob_up, 0.05, 0.95))
+    return {
+        "prob_up": prob_up,
+        "edge": float(abs(prob_up - 0.5)),
+        "median_ret": float(np.median(future_rets)),
+        "p10_ret": float(np.quantile(future_rets, 0.10)),
+        "p90_ret": float(np.quantile(future_rets, 0.90)),
+        "paths": int(paths),
+    }
+
 # ===========================================================================
 # 5. التدريب والتعلم من الأخطاء
 # ===========================================================================
@@ -745,7 +797,15 @@ def compute_sample_weights(df_subset, pair, tf, step):
     recency = np.exp(np.linspace(-1.2, 0.0, n))
     move_pct = df_subset["future_ret"].abs().to_numpy()
     atr_pct = df_subset["atr14"].to_numpy() * np.sqrt(step)
-    clarity_w = np.where(move_pct < (0.10 * np.maximum(atr_pct, 1e-6)), 0.35, 1.15)
+    clarity_w = np.where(
+        move_pct < (0.10 * np.maximum(atr_pct, 1e-6)),
+        0.30,
+        np.where(
+            move_pct < (0.35 * np.maximum(atr_pct, 1e-6)),
+            0.80,
+            1.25,
+        ),
+    )
     err_boost, mistakes = np.ones(n, dtype=float), 0
     try:
         c = db_connect()
@@ -1210,19 +1270,19 @@ def get_training_summary(pair):
     }
 
 def get_adaptive_engine_weights(pair, tf, step):
-    base = {"stat": 0.22, "gbdt": 0.42, "dl": 0.12, "kronos": 0.24}
+    base = {"stat": 0.20, "gbdt": 0.38, "dl": 0.10, "kronos": 0.22, "scenario": 0.10}
     try:
         c = db_connect()
         rows = c.execute(
-            "SELECT stat_prob, gbdt_prob, dl_prob, kronos_prob, actual_up FROM predictions WHERE pair=? AND timeframe=? AND step_idx=? AND status='SETTLED' AND model_version=? ORDER BY id DESC LIMIT 40",
+            "SELECT stat_prob, gbdt_prob, dl_prob, kronos_prob, scenario_prob, actual_up FROM predictions WHERE pair=? AND timeframe=? AND step_idx=? AND status='SETTLED' AND model_version=? ORDER BY id DESC LIMIT 40",
             (pair, tf, step, MODEL_VERSION)
         ).fetchall()
         c.close()
         if len(rows) < 10:
             return base
         scores = {}
-        for idx, name in enumerate(["stat", "gbdt", "dl", "kronos"], start=0):
-            valid = [(r[idx], r[4]) for r in rows if r[idx] is not None]
+        for idx, name in enumerate(["stat", "gbdt", "dl", "kronos", "scenario"], start=0):
+            valid = [(r[idx], r[5]) for r in rows if r[idx] is not None]
             scores[name] = max(0.05, (sum(1 for p, a in valid if (1 if p >= 0.5 else 0) == a) / len(valid)) ** 2) if len(valid) >= 6 else base[name]
         tot = sum(scores.values())
         return {k: v / tot for k, v in scores.items()}
@@ -1283,12 +1343,19 @@ def build_forecast(raw, pair):
                 net, scaler, _ = dl_obj
                 seq = valid[FEATURES].tail(SEQUENCE_LENGTH).to_numpy(dtype=np.float32)
                 seq = scaler.transform(seq).reshape(1, SEQUENCE_LENGTH, len(FEATURES))
-                with torch.no_grad():
-                    dl_p = float(torch.sigmoid(net(torch.from_numpy(seq))).item())
-                if training and training["dl_test_balanced_accuracy"] is not None:
+                dl_test_score = (
+                    training.get("dl_test_balanced_accuracy")
+                    if training else None
+                )
+                if dl_test_score is not None and float(dl_test_score) >= 0.52:
+                    with torch.no_grad():
+                        dl_p = float(torch.sigmoid(net(torch.from_numpy(seq))).item())
+                if training and dl_test_score is not None:
                     dl_status = (
                         "مدرب ومشارك؛ BA الاختبار "
-                        f"{training['dl_test_balanced_accuracy']:.3f}"
+                        f"{float(dl_test_score):.3f}"
+                        if float(dl_test_score) >= 0.52
+                        else f"مدرب ومستبعد من الدمج؛ BA الاختبار ضعيف {float(dl_test_score):.3f}"
                     )
                 else:
                     dl_status = "مدرب ومشارك؛ لا توجد نتيجة اختبار محفوظة"
@@ -1302,6 +1369,8 @@ def build_forecast(raw, pair):
                 }.get(training["dl_status"], "غير مدرب")
             stat_p = stat_probs[step]
             kr_p = kronos_map.get((tf, step))
+            scenario = historical_scenario_probs(raw, pair, tf, step)
+            scenario_p = scenario["prob_up"]
 
             w = get_adaptive_engine_weights(pair, tf, step)
             parts = [("stat", stat_p)]
@@ -1311,6 +1380,7 @@ def build_forecast(raw, pair):
                 parts.append(("dl", dl_p))
             if kr_p is not None:
                 parts.append(("kronos", kr_p))
+            parts.append(("scenario", scenario_p))
 
             tot_w = sum(w[k] for k, _ in parts)
             final_up = sum(w[k] * p for k, p in parts) / tot_w
@@ -1321,6 +1391,7 @@ def build_forecast(raw, pair):
                 "direction": direction, "prob_up": final_up, "conf": conf,
                 "stat_prob": stat_p, "gbdt_prob": gbdt_p,
                 "dl_prob": dl_p, "kronos_prob": kr_p,
+                "scenario_prob": scenario_p, "scenario": scenario,
                 "gbdt_status": gbdt_status, "dl_status": dl_status,
                 "training": training,
                 "feature_ts": int(bars["ts"].iloc[-1]),
@@ -1418,12 +1489,24 @@ def maybe_send_telegram(fc, raw):
         return
 
     chosen = [by_key[k] for k in selected]
-    dirs = {it["direction"] for it in chosen}
-    if len(dirs) != 1:
-        summary = " | ".join(f"{it['tf']}د-ش{it['step']}:{it['direction']}" for it in chosen)
-        tg_last_info[pair] = f"لا يوجد توافق اتجاه بعد ({summary})"
+    directions = [it["direction"] for it in chosen]
+    up_count = sum(direction == "صعود" for direction in directions)
+    down_count = sum(direction == "هبوط" for direction in directions)
+    neutral_count = len(directions) - up_count - down_count
+    if neutral_count:
+        tg_last_info[pair] = "بعض الشمعات المعلمة في حالة حياد"
         return
-    common_dir = next(iter(dirs))
+    common_dir = "صعود" if up_count >= down_count else "هبوط"
+    agreement_pct = round(100.0 * max(up_count, down_count) / len(chosen))
+    agreement_mode = str(config.get("agreement_mode", "all")).lower()
+    min_agreement = int(config.get("min_agreement", 75))
+    if agreement_mode == "all" and agreement_pct < 100:
+        summary = " | ".join(f"{it['tf']}د-ش{it['step']}:{it['direction']}" for it in chosen)
+        tg_last_info[pair] = f"لا يوجد توافق كامل بعد ({summary})"
+        return
+    if agreement_pct < min_agreement:
+        tg_last_info[pair] = f"الاتفاق {agreement_pct}% أقل من الحد المطلوب {min_agreement}%"
+        return
     if common_dir not in ("صعود", "هبوط"):
         tg_last_info[pair] = "الشمعات المعلمة في حالة حياد"
         return
@@ -1432,6 +1515,22 @@ def maybe_send_telegram(fc, raw):
     if min_c_pct < min_conf_pct:
         tg_last_info[pair] = f"الاتجاه {common_dir} لكن أقل ثقة {min_c_pct}% < المطلوب {int(min_conf_pct)}%"
         return
+
+    scenario_gate = ""
+    if bool(config.get("require_scenario", True)):
+        scenario_probs = [float(it.get("scenario_prob", 0.5)) for it in chosen]
+        if common_dir == "صعود":
+            scenario_conf_pct = round(100.0 * min(scenario_probs))
+        else:
+            scenario_conf_pct = round(100.0 * min(1.0 - p for p in scenario_probs))
+        scenario_min = int(config.get("scenario_min_conf", 55))
+        if scenario_conf_pct < scenario_min:
+            tg_last_info[pair] = (
+                f"السيناريو التاريخي ضعيف لاتجاه {common_dir}: "
+                f"{scenario_conf_pct}% < المطلوب {scenario_min}%"
+            )
+            return
+        scenario_gate = f"\nبوابة السيناريو التاريخي: نعم — ثقة {scenario_conf_pct}%"
 
     dur = estimate_trend_duration(raw, common_dir)
     if dur.get("duration_est") is not None:
@@ -1452,7 +1551,9 @@ def maybe_send_telegram(fc, raw):
         f"الاتجاه المتوقع: {common_dir}\n"
         f"المدة المتوقعة لحركة {common_dir}: {dur_txt}\n"
         f"توافق الشمعات ({len(chosen)}): {labels}\n"
+        f"اتفاق الاتجاه: {agreement_pct}% ({up_count} صعود / {down_count} هبوط)\n"
         f"أقل نسبة ثقة: {min_c_pct}%\n"
+        f"{scenario_gate.lstrip(chr(10))}\n"
         f"منع التكرار القادم: {wait_min} دقيقة"
     )
     try:
@@ -1496,14 +1597,16 @@ def save_all_3candle_predictions(fc):
                     pair, created_ts, created_at, ref_price, direction,
                     target_horizon, timeframe, step_idx, start_ts, end_ts,
                     prob_up, prob_down, pat_prob, stat_prob, gbdt_prob, dl_prob, kronos_prob,
+                    scenario_prob,
                     duration_est, duration_lo, duration_hi, duration_confidence, feature_ts,
                     model_name, model_version, status
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             """, (
                 fc["pair"], fc["ref_ts"], fc["created_at"], it["feature_price"], direction,
                 tf * step, tf, step, start_ts, end_ts,
                 p_up, 1.0 - p_up, None, it["stat_prob"], it["gbdt_prob"],
                 it["dl_prob"], it["kronos_prob"],
+                it["scenario_prob"],
                 dur.get("duration_est"), dur.get("duration_lo"), dur.get("duration_hi"), dur.get("confidence"),
                 it["feature_ts"],
                 f"Fusion-{tf}m-C{step}", MODEL_VERSION, "PENDING"
@@ -1515,6 +1618,7 @@ def save_all_3candle_predictions(fc):
                         "id": cur.lastrowid, "pair": fc["pair"], "created_at": fc["created_at"],
                         "ref_price": it["feature_price"], "direction": direction,
                         "target_horizon": f"{tf}m-C{step}", "prob_up": round(p_up, 4),
+                        "scenario_prob": round(float(it.get("scenario_prob", 0.5)), 4),
                         "duration_est": dur.get("duration_est") or "", "duration_range": rng,
                         "model_name": f"Fusion-{tf}m-C{step}", "status": "PENDING"
                     })
