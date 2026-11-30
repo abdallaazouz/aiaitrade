@@ -1310,6 +1310,16 @@ def build_forecast(raw, pair):
     raw = completed_minute_candles(raw)
     if raw is None or len(raw) < 150:
         return {"ok": False, "note": "بيانات غير كافية"}
+    now_ts = int(time.time())
+    latest_closed_ts = int(raw.iloc[-1]["ts"])
+    freshness_sec = max(0, now_ts - (latest_closed_ts + INTERVAL))
+    if freshness_sec > 10 * INTERVAL:
+        return {
+            "ok": False,
+            "note": "بيانات السوق متأخرة أكثر من 10 دقائق",
+            "freshness_sec": freshness_sec,
+            "latest_closed_ts": latest_closed_ts,
+        }
     kronos_map = kronos_predict_all(raw, pair)
     training_summary = get_training_summary(pair)
     tf_cards, all_items, timeframe_summary = {}, [], {}
@@ -1429,6 +1439,8 @@ def build_forecast(raw, pair):
     dur = aggregate_duration(timeframe_summary, direction)
     return {
         "ok": True, "pair": pair, "ref_price": float(raw.iloc[-1]["close"]), "ref_ts": int(raw.iloc[-1]["ts"]),
+        "latest_closed_ts": int(raw.iloc[-1]["ts"]),
+        "freshness_sec": max(0, int(time.time()) - (int(raw.iloc[-1]["ts"]) + INTERVAL)),
         "direction": direction, "prob_up": prob_up, "prob_down": 1.0 - prob_up,
         "dir_confidence": confidence, "agreement": agreement, "duration": dur,
         "tf_cards": tf_cards, "timeframe_summary": timeframe_summary,
@@ -1465,6 +1477,10 @@ def maybe_send_telegram(fc, raw):
     if not fc or not fc.get("ok"):
         return
     pair = fc["pair"]
+    freshness_sec = int(fc.get("freshness_sec", 0) or 0)
+    if freshness_sec > 5 * INTERVAL:
+        tg_last_info[pair] = f"رفض الإشعار: آخر بيانات مكتملة متأخرة {freshness_sec // 60} دقائق"
+        return
     config = pair_telegram_config(pair)
     if not config.get("enabled"):
         tg_last_info[pair] = "معطّل (فعّل الخيار واضغط حفظ)"
