@@ -783,6 +783,14 @@
           const bCls = c.direction === "صعود" ? "up" : (c.direction === "هبوط" ? "down" : "neutral");
           const arrow = c.direction === "صعود" ? "▲" : (c.direction === "هبوط" ? "▼" : "◆");
           const confPct = Math.round(c.conf * 100);
+          const targetTime = c.target_ts
+            ? new Date(c.target_ts * 1000).toLocaleString("ar-EG", {
+                timeZone: "Africa/Cairo",
+                hour: "2-digit",
+                minute: "2-digit",
+                hour12: false,
+              })
+            : "—";
           const accObj = byTfStep[`${tf}_${c.step}`];
           const accTxt = accObj && accObj.settled ? `دقة ${accObj.hit_rate.toFixed(0)}% (${accObj.hits}/${accObj.settled})` : "قيد التقييم";
           const training = c.training || (fc.training_summary || {})[`${tf}_${c.step}`];
@@ -809,6 +817,7 @@
                 <div><b>الشمعة ${c.step}</b> <span class="muted">(+${c.offset_min}د)</span></div>
                 <span class="dir-badge ${bCls}">${arrow} ${c.direction} ${confPct}%</span>
               </div>
+              <div class="muted" style="font-size:0.78rem;">الهدف الزمني المطلق: ${targetTime} بتوقيت القاهرة</div>
               <div class="prog-track"><div class="prog-fill ${bCls}" style="width:${confPct}%"></div></div>
               <div class="experts-row">
                 <span class="exp-chip" title="${c.gbdt_status || "غير مدرب"}">GBDT ${c.gbdt_prob === null || c.gbdt_prob === undefined ? (c.gbdt_status || "غير مدرب") : pctStr(c.gbdt_prob)}</span>
