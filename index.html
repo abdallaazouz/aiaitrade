@@ -715,6 +715,20 @@
 
     const fc = pairState.forecast;
     document.getElementById("stStatus").textContent = pairState.engine_status || s.engine_status || "—";
+    if (fc && fc.latest_closed_ts) {
+      const closedAt = new Date(fc.latest_closed_ts * 1000).toLocaleString("ar-EG", {
+        timeZone: "Africa/Cairo",
+        hour: "2-digit",
+        minute: "2-digit",
+        hour12: false,
+      });
+      const freshness = Number(fc.freshness_sec || 0);
+      const freshnessText = freshness >= 60
+        ? `متأخر ${Math.floor(freshness / 60)}د`
+        : `جديد ${freshness}ث`;
+      document.getElementById("marketMeta").textContent =
+        `آخر شمعة دقيقة مكتملة فعليًا: ${closedAt} بتوقيت القاهرة • ${freshnessText}`;
+    }
     const trainingStatus = pairState.training_status || {};
     const trainingActive = trainingStatus.active;
     const trainingJobs = Number(trainingStatus.jobs || 0);
@@ -747,6 +761,9 @@
       hero.className = "hero-banner " + cls;
       const tfCount = Object.keys(fc.timeframe_summary || {}).length;
       document.getElementById("marketMeta").textContent =
+        (fc.latest_closed_ts
+          ? `آخر شمعة دقيقة مكتملة: ${new Date(fc.latest_closed_ts * 1000).toLocaleString("ar-EG", { timeZone: "Africa/Cairo", hour: "2-digit", minute: "2-digit", hour12: false })} بتوقيت القاهرة • تأخير ${Math.floor(Number(fc.freshness_sec || 0) / 60)}د • `
+          : "") +
         "أعداد بيانات تدريب GBDT الفعلية محفوظة وتظهر لكل هدف.";
       document.getElementById("heroDirText").textContent =
         `اتجاه السوق: ${fc.direction} — الثقة ${Math.round(fc.dir_confidence * 100)}%`;
