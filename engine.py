@@ -1869,6 +1869,26 @@ def push_to_cloud(raw, pair, max_ts, gaps, status_text):
         pair_backlog_copy = sum(len(items) for items in pair_training_backlog.values())
     tail = [{"ts": int(r.ts), "close": float(r.close)} for r in raw.tail(50).itertuples()] if raw is not None and not raw.empty else []
     forecast = pair_forecasts.get(pair, {"ok": False, "note": "في انتظار أول توقع"})
+    forecast = dict(forecast) if isinstance(forecast, dict) else {"ok": False, "note": "توقع غير صالح"}
+    if not raw.empty:
+        latest_closed_ts = int(raw.iloc[-1]["ts"])
+        current_freshness_sec = max(
+            0,
+            int(time.time()) - (latest_closed_ts + INTERVAL),
+        )
+        forecast["latest_closed_ts"] = latest_closed_ts
+        forecast["freshness_sec"] = current_freshness_sec
+        if current_freshness_sec > LIVE_DATA_MAX_STALE_SEC:
+            forecast["ok"] = False
+            forecast["note"] = (
+                f"بيانات السوق متأخرة {current_freshness_sec // 60}د "
+                f"{current_freshness_sec % 60}ث"
+            )
+            status_text = (
+                f"بيانات السوق متأخرة: "
+                f"{current_freshness_sec // 60}د "
+                f"{current_freshness_sec % 60}ث"
+            )
     fc_send = {k: v for k, v in forecast.items() if k != "all_items"} if forecast and forecast.get("ok") else forecast
     cd_left = max(0, int(tg_cooldown_until.get(pair, 0) - time.time()))
     pair_runtime_states[pair] = {
@@ -1981,6 +2001,7 @@ if __name__ == "__main__":
     initialized_pairs = set()
     last_forecast_key = {}
     last_settlement_key = {}
+    stale_fetch_cycles = {}
 
     # إرسال فوري للويب منذ الثانية الأولى حتى ترى الحالة الحية
     add_log("🚀 بدء تشغيل المحرك على GitHub Actions...")
