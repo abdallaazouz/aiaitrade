@@ -51,7 +51,6 @@ try:
     import torch
     from torch import nn
     import torch.nn.functional as F
-    torch.set_num_threads(1)
     TORCH_AVAILABLE = True
 except ImportError:
     TORCH_AVAILABLE = False
@@ -84,10 +83,6 @@ TG_BOT_TOKEN = os.environ.get("TG_BOT_TOKEN", "").strip()
 TG_CHAT_ID = os.environ.get("TG_CHAT_ID", "").strip()
 MAX_RUNTIME_SEC = int(os.environ.get("MAX_RUNTIME_SEC", "16200"))
 ENABLE_KRONOS = os.environ.get("ENABLE_KRONOS", "1") == "1"
-PAYOUT = float(os.environ.get("PAYOUT", "0.85"))  # عائد الصفقة الرابحة (0.85 = 85%)
-BREAKEVEN_PCT = 100.0 / (1.0 + PAYOUT)           # نسبة النجاح اللازمة للتعادل
-RETRAIN_MIN_INTERVAL_SEC = int(os.environ.get("RETRAIN_MIN_INTERVAL_SEC", "10800"))
-GBDT_UNQUALIFIED_WEIGHT = 0.35  # تخفيض وزن GBDT الذي لم يجتز الاختبار الزمني
 
 CAIRO_TZ = ZoneInfo("Africa/Cairo")
 FOREX_PAIRS = frozenset({
@@ -97,14 +92,13 @@ FOREX_PAIRS = frozenset({
 DEFAULT_PAIR = os.environ.get("DEFAULT_PAIR", "EURUSD").strip().upper()
 
 DATA_DIR = Path("data")
-MODEL_VERSION = "v10-scenario-ensemble"
+MODEL_VERSION = "v9-full-history"
 MODEL_DIR = DATA_DIR / "models_v9"
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 MODEL_DIR.mkdir(parents=True, exist_ok=True)
 LOCAL_DB = DATA_DIR / "iq_ai_data.sqlite3"
 
 INTERVAL = 60
-LIVE_DATA_MAX_STALE_SEC = 90
 MAX_CANDLES_IN_MEMORY = 40000
 MAX_TIMEFRAME_CANDLES = 1000
 SEQUENCE_LENGTH = 64
@@ -186,15 +180,7 @@ gbdt_models, dl_models = {}, {}
 last_mistake_retrain, last_retrain_ts = {}, {}
 last_train_ts = {}
 
-DEFAULT_TG_CONFIG = {
-    "enabled": False,
-    "min_conf": 62,
-    "cooldown_min": 60,
-    "candles": ["5_1", "5_2", "5_3"],
-    "agreement_mode": "all",
-    "require_scenario": True,
-    "scenario_min_conf": 55,
-}
+DEFAULT_TG_CONFIG = {"enabled": False, "min_conf": 62, "cooldown_min": 60, "candles": ["5_1", "5_2", "5_3"]}
 tg_configs = {}
 tg_cooldown_until = {}
 tg_last_info = {}
@@ -210,15 +196,8 @@ pair_runtime_states = {}
 kronos_predictor = None
 kronos_cache = {}  # (pair, last_ts) -> {(tf, step): prob}
 
-def _redact(text):
-    text = str(text)
-    for secret in (TG_BOT_TOKEN, IQ_PASSWORD, SECRET_TOKEN):
-        if secret and len(secret) >= 6:
-            text = text.replace(secret, "***")
-    return text
-
 def add_log(msg):
-    line = f"[{datetime.now(CAIRO_TZ).strftime('%H:%M:%S')}] {_redact(msg)}"
+    line = f"[{datetime.now(CAIRO_TZ).strftime('%H:%M:%S')}] {msg}"
     try:
         print(line, flush=True)
     except UnicodeEncodeError:
@@ -270,29 +249,16 @@ def kronos_predict_all(raw: pd.DataFrame, pair: str):
         closes = pred_df["close"].to_numpy(dtype=float)
         ref_close = float(sub.iloc[-1]["close"])
         vol = float(np.std(np.diff(np.log(np.maximum(sub["close"].to_numpy()[-60:], 1e-9))))) + 1e-6
-        close_by_ts = dict(zip(sub["ts"].astype("int64"), sub["close"].astype(float)))
 
-        # الأهداف معرّفة من حدود شموع الفريم (feature_ts) لا من "الآن"؛ لذلك نزيح
-        # فهارس التنبؤ بعدد الدقائق التي مضت منذ إغلاق آخر شمعة فريم.
-        now_end = last_ts + INTERVAL
         out = {}
         for tf in TIMEFRAMES:
-            width = tf * INTERVAL
-            boundary = (now_end // width) * width
-            elapsed = int((now_end - boundary) // INTERVAL)
             for step in STEPS:
-                start_off = (step - 1) * tf - elapsed
-                end_off = step * tf - elapsed
-                if start_off > 0:
-                    p0 = closes[min(start_off - 1, len(closes) - 1)]
-                    unc_min = tf
-                else:
-                    start_ts = boundary + (step - 1) * width
-                    p0 = ref_close if start_off == 0 else close_by_ts.get(start_ts - INTERVAL, ref_close)
-                    unc_min = max(1, end_off)  # الجزء المنقضي معلوم؛ الغموض فيما تبقى فقط
-                p1 = closes[min(max(end_off - 1, 0), len(closes) - 1)]
+                idx0 = (step - 1) * tf - 1
+                idx1 = step * tf - 1
+                p0 = ref_close if idx0 < 0 else closes[min(idx0, len(closes) - 1)]
+                p1 = closes[min(idx1, len(closes) - 1)]
                 log_ret = np.log(max(p1, 1e-9) / max(p0, 1e-9))
-                z = log_ret / (vol * np.sqrt(unc_min) + 1e-6)
+                z = log_ret / (vol * np.sqrt(tf) + 1e-6)
                 out[(tf, step)] = float(sp_stats.norm.cdf(np.clip(z * 1.3, -2.5, 2.5)))
         kronos_cache.clear()
         kronos_cache[(pair, last_ts)] = out
@@ -369,7 +335,6 @@ def db_connect():
                             start_ts INTEGER, end_ts INTEGER, start_price REAL,
                             prob_up REAL, prob_down REAL,
                             pat_prob REAL, stat_prob REAL, gbdt_prob REAL, dl_prob REAL, kronos_prob REAL,
-                            scenario_prob REAL,
                             duration_est INTEGER, duration_lo INTEGER, duration_hi INTEGER,
                             duration_confidence REAL, feature_ts INTEGER,
                             model_name TEXT, model_version TEXT,
@@ -384,7 +349,6 @@ def db_connect():
                         ("start_ts", "INTEGER"), ("end_ts", "INTEGER"), ("start_price", "REAL"),
                         ("pat_prob", "REAL"), ("stat_prob", "REAL"), ("gbdt_prob", "REAL"),
                         ("dl_prob", "REAL"), ("kronos_prob", "REAL"),
-                        ("scenario_prob", "REAL"),
                         ("feature_ts", "INTEGER"),
                     ]:
                         if col_name not in cols:
@@ -773,48 +737,6 @@ def statistical_geo_probs(raw: pd.DataFrame, tf: int):
         out[s] = float(sp_stats.norm.cdf(np.clip(z_pred * 1.4, -2.5, 2.5)))
     return out
 
-
-def historical_scenario_probs(raw: pd.DataFrame, pair: str, tf: int, step: int, paths: int = 2000, bars=None):
-    """Historical block bootstrap for the 12 forecast targets.
-
-    It is a scenario check, not a standalone trade prediction. It uses only
-    completed timeframe bars and a reproducible return pool.
-    """
-    if raw is None or raw.empty:
-        return {"prob_up": 0.5, "edge": 0.0, "median_ret": 0.0,
-                "p10_ret": 0.0, "p90_ret": 0.0, "paths": 0}
-    if bars is None:
-        bars = closed_timeframe_bars(raw, tf, limit=MAX_TIMEFRAME_CANDLES)
-    if bars is None or len(bars) < 50:
-        return {"prob_up": 0.5, "edge": 0.0, "median_ret": 0.0,
-                "p10_ret": 0.0, "p90_ret": 0.0, "paths": 0}
-    closes = bars["close"].to_numpy(dtype=float)
-    if len(closes) < 2:
-        return {"prob_up": 0.5, "edge": 0.0, "median_ret": 0.0,
-                "p10_ret": 0.0, "p90_ret": 0.0, "paths": 0}
-    log_returns = np.diff(np.log(np.maximum(closes, 1e-9)))
-    log_returns = log_returns[np.isfinite(log_returns)]
-    if len(log_returns) < 30:
-        return {"prob_up": 0.5, "edge": 0.0, "median_ret": 0.0,
-                "p10_ret": 0.0, "p90_ret": 0.0, "paths": 0}
-
-    horizon = int(step)
-    seed_text = f"{pair}-{tf}-{step}-{int(bars['ts'].iloc[-1])}"
-    seed = sum((i + 1) * ord(ch) for i, ch in enumerate(seed_text)) % (2 ** 32)
-    rng = np.random.default_rng(seed)
-    drawn = rng.choice(log_returns, size=(int(paths), horizon), replace=True)
-    future_rets = np.exp(np.sum(drawn, axis=1)) - 1.0
-    prob_up = float(np.mean(future_rets > 0))
-    prob_up = float(np.clip(prob_up, 0.05, 0.95))
-    return {
-        "prob_up": prob_up,
-        "edge": float(abs(prob_up - 0.5)),
-        "median_ret": float(np.median(future_rets)),
-        "p10_ret": float(np.quantile(future_rets, 0.10)),
-        "p90_ret": float(np.quantile(future_rets, 0.90)),
-        "paths": int(paths),
-    }
-
 # ===========================================================================
 # 5. التدريب والتعلم من الأخطاء
 # ===========================================================================
@@ -823,15 +745,7 @@ def compute_sample_weights(df_subset, pair, tf, step):
     recency = np.exp(np.linspace(-1.2, 0.0, n))
     move_pct = df_subset["future_ret"].abs().to_numpy()
     atr_pct = df_subset["atr14"].to_numpy() * np.sqrt(step)
-    clarity_w = np.where(
-        move_pct < (0.10 * np.maximum(atr_pct, 1e-6)),
-        0.30,
-        np.where(
-            move_pct < (0.35 * np.maximum(atr_pct, 1e-6)),
-            0.80,
-            1.25,
-        ),
-    )
+    clarity_w = np.where(move_pct < (0.10 * np.maximum(atr_pct, 1e-6)), 0.35, 1.15)
     err_boost, mistakes = np.ones(n, dtype=float), 0
     try:
         c = db_connect()
@@ -842,16 +756,14 @@ def compute_sample_weights(df_subset, pair, tf, step):
         c.close()
         fb = {int(ts): (int(hit), float(pup or 0.5)) for ts, hit, pup in rows if hit is not None}
         if fb:
-            bar_width = tf * INTERVAL
             for idx, t in enumerate(df_subset["ts"].astype(int).to_numpy()):
-                key = t + bar_width  # feature_ts = نهاية الشمعة وليس بدايتها
-                if key in fb:
-                    hit, pup = fb[key]
+                if t in fb:
+                    hit, pup = fb[t]
                     if hit == 0:
-                        err_boost[idx] = 1.5 + abs(pup - 0.5)
+                        err_boost[idx] = 3.0 + 3.0 * abs(pup - 0.5)
                         mistakes += 1
                     else:
-                        err_boost[idx] = 1.0
+                        err_boost[idx] = 1.10
     except Exception as exc:
         add_log(f"تعذر تحميل أوزان التعلم من نتائج التوقعات: {exc}")
     w = recency * clarity_w * err_boost
@@ -1298,24 +1210,22 @@ def get_training_summary(pair):
     }
 
 def get_adaptive_engine_weights(pair, tf, step):
-    base = {"stat": 0.20, "gbdt": 0.38, "dl": 0.10, "kronos": 0.22, "scenario": 0.10}
+    base = {"stat": 0.22, "gbdt": 0.42, "dl": 0.12, "kronos": 0.24}
     try:
         c = db_connect()
         rows = c.execute(
-            "SELECT stat_prob, gbdt_prob, dl_prob, kronos_prob, scenario_prob, actual_up FROM predictions WHERE pair=? AND timeframe=? AND step_idx=? AND status='SETTLED' AND model_version=? ORDER BY id DESC LIMIT 200",
+            "SELECT stat_prob, gbdt_prob, dl_prob, kronos_prob, actual_up FROM predictions WHERE pair=? AND timeframe=? AND step_idx=? AND status='SETTLED' AND model_version=? ORDER BY id DESC LIMIT 40",
             (pair, tf, step, MODEL_VERSION)
         ).fetchall()
         c.close()
-        if len(rows) < 30:
+        if len(rows) < 10:
             return base
         scores = {}
-        for idx, name in enumerate(["stat", "gbdt", "dl", "kronos", "scenario"], start=0):
-            valid = [(r[idx], r[5]) for r in rows if r[idx] is not None]
+        for idx, name in enumerate(["stat", "gbdt", "dl", "kronos"], start=0):
+            valid = [(r[idx], r[4]) for r in rows if r[idx] is not None]
             scores[name] = max(0.05, (sum(1 for p, a in valid if (1 if p >= 0.5 else 0) == a) / len(valid)) ** 2) if len(valid) >= 6 else base[name]
         tot = sum(scores.values())
-        adaptive = {k: v / tot for k, v in scores.items()}
-        blend = min(0.5, len(rows) / 400.0)
-        return {k: (1 - blend) * base[k] + blend * adaptive[k] for k in base}
+        return {k: v / tot for k, v in scores.items()}
     except Exception:
         return base
 
@@ -1341,16 +1251,6 @@ def build_forecast(raw, pair):
     raw = completed_minute_candles(raw)
     if raw is None or len(raw) < 150:
         return {"ok": False, "note": "بيانات غير كافية"}
-    now_ts = int(time.time())
-    latest_closed_ts = int(raw.iloc[-1]["ts"])
-    freshness_sec = max(0, now_ts - (latest_closed_ts + INTERVAL))
-    if freshness_sec > LIVE_DATA_MAX_STALE_SEC:
-        return {
-            "ok": False,
-            "note": f"بيانات السوق متأخرة أكثر من {LIVE_DATA_MAX_STALE_SEC} ثانية",
-            "freshness_sec": freshness_sec,
-            "latest_closed_ts": latest_closed_ts,
-        }
     kronos_map = kronos_predict_all(raw, pair)
     training_summary = get_training_summary(pair)
     tf_cards, all_items, timeframe_summary = {}, [], {}
@@ -1362,9 +1262,6 @@ def build_forecast(raw, pair):
             tf_cards[str(tf)] = []
             continue
         row = valid.iloc[-1:]
-        if int(row["ts"].iloc[0]) != int(bars["ts"].iloc[-1]):
-            tf_cards[str(tf)] = []  # آخر شمعة بلا مؤشرات صالحة: لا نستخدم صفًا أقدم
-            continue
         x_np = row[FEATURES].to_numpy(dtype=np.float32)
         stat_probs = statistical_geo_probs(bars, tf)
         candles_3 = []
@@ -1386,19 +1283,12 @@ def build_forecast(raw, pair):
                 net, scaler, _ = dl_obj
                 seq = valid[FEATURES].tail(SEQUENCE_LENGTH).to_numpy(dtype=np.float32)
                 seq = scaler.transform(seq).reshape(1, SEQUENCE_LENGTH, len(FEATURES))
-                dl_test_score = (
-                    training.get("dl_test_balanced_accuracy")
-                    if training else None
-                )
-                if dl_test_score is not None and float(dl_test_score) >= 0.52:
-                    with torch.no_grad():
-                        dl_p = float(torch.sigmoid(net(torch.from_numpy(seq))).item())
-                if training and dl_test_score is not None:
+                with torch.no_grad():
+                    dl_p = float(torch.sigmoid(net(torch.from_numpy(seq))).item())
+                if training and training["dl_test_balanced_accuracy"] is not None:
                     dl_status = (
                         "مدرب ومشارك؛ BA الاختبار "
-                        f"{float(dl_test_score):.3f}"
-                        if float(dl_test_score) >= 0.52
-                        else f"مدرب ومستبعد من الدمج؛ BA الاختبار ضعيف {float(dl_test_score):.3f}"
+                        f"{training['dl_test_balanced_accuracy']:.3f}"
                     )
                 else:
                     dl_status = "مدرب ومشارك؛ لا توجد نتيجة اختبار محفوظة"
@@ -1412,12 +1302,8 @@ def build_forecast(raw, pair):
                 }.get(training["dl_status"], "غير مدرب")
             stat_p = stat_probs[step]
             kr_p = kronos_map.get((tf, step))
-            scenario = historical_scenario_probs(raw, pair, tf, step, bars=bars)
-            scenario_p = scenario["prob_up"]
 
             w = get_adaptive_engine_weights(pair, tf, step)
-            if brain is not None and not brain.quality_passed:
-                w["gbdt"] *= GBDT_UNQUALIFIED_WEIGHT
             parts = [("stat", stat_p)]
             if gbdt_p is not None:
                 parts.append(("gbdt", gbdt_p))
@@ -1425,7 +1311,6 @@ def build_forecast(raw, pair):
                 parts.append(("dl", dl_p))
             if kr_p is not None:
                 parts.append(("kronos", kr_p))
-            parts.append(("scenario", scenario_p))
 
             tot_w = sum(w[k] for k, _ in parts)
             final_up = sum(w[k] * p for k, p in parts) / tot_w
@@ -1436,11 +1321,9 @@ def build_forecast(raw, pair):
                 "direction": direction, "prob_up": final_up, "conf": conf,
                 "stat_prob": stat_p, "gbdt_prob": gbdt_p,
                 "dl_prob": dl_p, "kronos_prob": kr_p,
-                "scenario_prob": scenario_p, "scenario": scenario,
                 "gbdt_status": gbdt_status, "dl_status": dl_status,
                 "training": training,
-                "feature_ts": int(bars["ts"].iloc[-1]) + tf * INTERVAL,
-                "target_ts": int(bars["ts"].iloc[-1]) + tf * INTERVAL + step * tf * INTERVAL,
+                "feature_ts": int(bars["ts"].iloc[-1]),
                 "feature_price": float(bars["close"].iloc[-1]),
             }
             candles_3.append(item)
@@ -1476,8 +1359,6 @@ def build_forecast(raw, pair):
     dur = aggregate_duration(timeframe_summary, direction)
     return {
         "ok": True, "pair": pair, "ref_price": float(raw.iloc[-1]["close"]), "ref_ts": int(raw.iloc[-1]["ts"]),
-        "latest_closed_ts": int(raw.iloc[-1]["ts"]),
-        "freshness_sec": max(0, int(time.time()) - (int(raw.iloc[-1]["ts"]) + INTERVAL)),
         "direction": direction, "prob_up": prob_up, "prob_down": 1.0 - prob_up,
         "dir_confidence": confidence, "agreement": agreement, "duration": dur,
         "tf_cards": tf_cards, "timeframe_summary": timeframe_summary,
@@ -1492,11 +1373,7 @@ def send_telegram_message(text):
     if not TG_BOT_TOKEN or not TG_CHAT_ID:
         raise RuntimeError("TG_BOT_TOKEN أو TG_CHAT_ID غير مضبوط")
     url = f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendMessage"
-    try:
-        r = requests.post(url, json={"chat_id": TG_CHAT_ID, "text": text}, timeout=10).json()
-    except Exception as exc:
-        # لا نمرر نص الاستثناء: يحتوي رابط الطلب وفيه توكن البوت
-        raise RuntimeError(f"فشل الاتصال بتليجرام ({type(exc).__name__})") from None
+    r = requests.post(url, json={"chat_id": TG_CHAT_ID, "text": text}, timeout=10).json()
     if not r.get("ok"):
         raise RuntimeError(r.get("description", "فشل إرسال تليجرام"))
 
@@ -1518,10 +1395,6 @@ def maybe_send_telegram(fc, raw):
     if not fc or not fc.get("ok"):
         return
     pair = fc["pair"]
-    freshness_sec = int(fc.get("freshness_sec", 0) or 0)
-    if freshness_sec > LIVE_DATA_MAX_STALE_SEC:
-        tg_last_info[pair] = f"رفض الإشعار: آخر بيانات مكتملة متأخرة {freshness_sec // 60} دقائق"
-        return
     config = pair_telegram_config(pair)
     if not config.get("enabled"):
         tg_last_info[pair] = "معطّل (فعّل الخيار واضغط حفظ)"
@@ -1545,23 +1418,12 @@ def maybe_send_telegram(fc, raw):
         return
 
     chosen = [by_key[k] for k in selected]
-    directions = [it["direction"] for it in chosen]
-    up_count = sum(direction == "صعود" for direction in directions)
-    down_count = sum(direction == "هبوط" for direction in directions)
-    neutral_count = len(directions) - up_count - down_count
-    if neutral_count:
-        tg_last_info[pair] = "بعض الشمعات المعلمة في حالة حياد"
-        return
-    common_dir = "صعود" if up_count >= down_count else "هبوط"
-    agreement_pct = round(100.0 * max(up_count, down_count) / len(chosen))
-    agreement_mode = str(config.get("agreement_mode", "all")).lower()
-    if agreement_mode == "all" and agreement_pct < 100:
+    dirs = {it["direction"] for it in chosen}
+    if len(dirs) != 1:
         summary = " | ".join(f"{it['tf']}د-ش{it['step']}:{it['direction']}" for it in chosen)
-        tg_last_info[pair] = f"لا يوجد توافق كامل بعد ({summary})"
+        tg_last_info[pair] = f"لا يوجد توافق اتجاه بعد ({summary})"
         return
-    if agreement_mode == "majority" and agreement_pct <= 50:
-        tg_last_info[pair] = f"لا توجد أغلبية اتجاه واضحة ({agreement_pct}% اتفاق)"
-        return
+    common_dir = next(iter(dirs))
     if common_dir not in ("صعود", "هبوط"):
         tg_last_info[pair] = "الشمعات المعلمة في حالة حياد"
         return
@@ -1569,32 +1431,6 @@ def maybe_send_telegram(fc, raw):
     min_c_pct = min(round(it["conf"] * 100) for it in chosen)
     if min_c_pct < min_conf_pct:
         tg_last_info[pair] = f"الاتجاه {common_dir} لكن أقل ثقة {min_c_pct}% < المطلوب {int(min_conf_pct)}%"
-        return
-
-    scenario_gate = ""
-    if bool(config.get("require_scenario", True)):
-        scenario_probs = [float(it.get("scenario_prob", 0.5)) for it in chosen]
-        if common_dir == "صعود":
-            scenario_conf_pct = round(100.0 * min(scenario_probs))
-        else:
-            scenario_conf_pct = round(100.0 * min(1.0 - p for p in scenario_probs))
-        scenario_min = int(config.get("scenario_min_conf", 55))
-        if scenario_conf_pct < scenario_min:
-            tg_last_info[pair] = (
-                f"السيناريو التاريخي ضعيف لاتجاه {common_dir}: "
-                f"{scenario_conf_pct}% < المطلوب {scenario_min}%"
-            )
-            return
-        scenario_gate = f"\nبوابة السيناريو التاريخي: نعم — ثقة {scenario_conf_pct}%"
-
-    # الإشارة تخص نافذة تبدأ عند إغلاق شمعة الفريم؛ بعد التأخر لا قيمة للدخول
-    max_delay = int(config.get("max_entry_delay_sec", 90) or 0)
-    entry_delay = int(time.time() - max(int(it["feature_ts"]) for it in chosen))
-    if max_delay > 0 and entry_delay > max_delay:
-        tg_last_info[pair] = (
-            f"إشارة {common_dir} متأخرة {entry_delay}ث عن إغلاق الشمعة "
-            f"(الحد {max_delay}ث) — بانتظار الشمعة التالية"
-        )
         return
 
     dur = estimate_trend_duration(raw, common_dir)
@@ -1610,28 +1446,13 @@ def maybe_send_telegram(fc, raw):
     wait_min = int(user_cd) if user_cd > 0 else est_min
 
     labels = "، ".join(f"{it['tf']}د-ش{it['step']}" for it in chosen)
-    latest_closed = int(fc.get("latest_closed_ts", time.time()))
-    predicted_at = datetime.fromtimestamp(latest_closed + INTERVAL, CAIRO_TZ).strftime("%H:%M")
-    target_times = []
-    for it in chosen:
-        absolute_ts = int(it.get("target_ts") or (
-            latest_closed + it["offset_min"] * INTERVAL
-        ))
-        target_times.append(datetime.fromtimestamp(absolute_ts, CAIRO_TZ).strftime("%H:%M"))
-    target_txt = "، ".join(sorted(set(target_times)))
     msg = (
         f"📊 إشارة تداول\n"
         f"العملة: {pair}\n"
-        f"وقت أساس التوقع: {predicted_at} بتوقيت القاهرة\n"
         f"الاتجاه المتوقع: {common_dir}\n"
         f"المدة المتوقعة لحركة {common_dir}: {dur_txt}\n"
-        f"أفق الإشارة: حتى {target_txt}\n"
-        f"مضى على إغلاق الشمعة: {entry_delay} ثانية — الدخول فورًا\n"
-        f"نقطة التعادل عند عائد {int(PAYOUT * 100)}%: {BREAKEVEN_PCT:.1f}%\n"
         f"توافق الشمعات ({len(chosen)}): {labels}\n"
-        f"اتفاق الاتجاه: {agreement_pct}% ({up_count} صعود / {down_count} هبوط)\n"
         f"أقل نسبة ثقة: {min_c_pct}%\n"
-        f"{scenario_gate.lstrip(chr(10))}\n"
         f"منع التكرار القادم: {wait_min} دقيقة"
     )
     try:
@@ -1667,24 +1488,22 @@ def save_all_3candle_predictions(fc):
         if feature_ts <= saved_features.get((tf, step), -1):
             continue
         direction = "صعود" if p_up >= 0.5 else "هبوط"
-        start_ts = feature_ts + (step - 1) * tf * INTERVAL
-        end_ts = feature_ts + step * tf * INTERVAL
+        start_ts = feature_ts + (tf - 1 + (step - 1) * tf) * INTERVAL
+        end_ts = feature_ts + (tf - 1 + step * tf) * INTERVAL
         try:
             cur = c.execute("""
                 INSERT OR IGNORE INTO predictions(
                     pair, created_ts, created_at, ref_price, direction,
                     target_horizon, timeframe, step_idx, start_ts, end_ts,
                     prob_up, prob_down, pat_prob, stat_prob, gbdt_prob, dl_prob, kronos_prob,
-                    scenario_prob,
                     duration_est, duration_lo, duration_hi, duration_confidence, feature_ts,
                     model_name, model_version, status
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             """, (
                 fc["pair"], fc["ref_ts"], fc["created_at"], it["feature_price"], direction,
                 tf * step, tf, step, start_ts, end_ts,
                 p_up, 1.0 - p_up, None, it["stat_prob"], it["gbdt_prob"],
                 it["dl_prob"], it["kronos_prob"],
-                it["scenario_prob"],
                 dur.get("duration_est"), dur.get("duration_lo"), dur.get("duration_hi"), dur.get("confidence"),
                 it["feature_ts"],
                 f"Fusion-{tf}m-C{step}", MODEL_VERSION, "PENDING"
@@ -1696,7 +1515,6 @@ def save_all_3candle_predictions(fc):
                         "id": cur.lastrowid, "pair": fc["pair"], "created_at": fc["created_at"],
                         "ref_price": it["feature_price"], "direction": direction,
                         "target_horizon": f"{tf}m-C{step}", "prob_up": round(p_up, 4),
-                        "scenario_prob": round(float(it.get("scenario_prob", 0.5)), 4),
                         "duration_est": dur.get("duration_est") or "", "duration_range": rng,
                         "model_name": f"Fusion-{tf}m-C{step}", "status": "PENDING"
                     })
@@ -1710,7 +1528,7 @@ def settle_pending_predictions(raw, pair):
     if raw is None or raw.empty:
         return
     price_map = dict(zip(raw["ts"].astype(int), raw["close"].astype(float)))
-    latest_ts = max(price_map.keys())
+    times = sorted(price_map.keys())
     c = db_connect()
     rows = c.execute(
         "SELECT id, created_ts, created_at, ref_price, direction, timeframe, step_idx, start_ts, end_ts, prob_up, duration_est, duration_lo, duration_hi FROM predictions WHERE pair=? AND status='PENDING' AND model_version=?",
@@ -1721,28 +1539,9 @@ def settle_pending_predictions(raw, pair):
         tf, step = int(tf or 5), int(step or 1)
         sts = int(sts or (cts + (step - 1) * tf * INTERVAL))
         ets = int(ets or (cts + step * tf * INTERVAL))
-        # سعر اللحظة T هو إغلاق شمعة الدقيقة التي بدأت عند T-60
-        p_start = price_map.get(sts - INTERVAL)
-        p_end = price_map.get(ets - INTERVAL)
-        now_iso = datetime.now(CAIRO_TZ).isoformat(timespec="seconds")
+        p_start = next((price_map[t] for t in times if t >= sts), None)
+        p_end = next((price_map[t] for t in times if t >= ets), None)
         if p_start is None or p_end is None:
-            if latest_ts >= ets + 10 * INTERVAL:  # فجوة دائمة في البيانات
-                c.execute("UPDATE predictions SET status='VOID', settled_at=? WHERE id=?", (now_iso, pid))
-            continue
-        if p_end == p_start:  # تعادل: تُسترد الصفقة ولا تُحتسب نجاحًا ولا فشلًا
-            c.execute(
-                "UPDATE predictions SET status='VOID', start_price=?, actual_price=?, settled_at=? WHERE id=?",
-                (p_start, p_end, now_iso, pid)
-            )
-            with state_lock:
-                pending_sheet_preds.append({
-                    "id": pid, "pair": pair, "created_at": cat, "ref_price": p_start,
-                    "direction": direction, "target_horizon": f"{tf}m-C{step}",
-                    "prob_up": round(p_up, 4), "duration_est": dest or "",
-                    "duration_range": f"{dlo}-{dhi}" if dest else "",
-                    "model_name": f"Fusion-{tf}m-C{step}", "status": "VOID",
-                    "actual_price": p_end, "hit": "", "settled_at": now_iso
-                })
             continue
         actual_up = 1 if p_end > p_start else 0
         hit = 1 if actual_up == (1 if (p_up or 0) >= 0.5 else 0) else 0
@@ -1764,11 +1563,10 @@ def settle_pending_predictions(raw, pair):
     c.commit()
     for tf, step in retrain_candidates:
         mistakes = c.execute("SELECT COUNT(*) FROM predictions WHERE pair=? AND timeframe=? AND step_idx=? AND status='SETTLED' AND hit=0 AND model_version=?", (pair, tf, step, MODEL_VERSION)).fetchone()[0]
-        last12 = c.execute("SELECT hit FROM predictions WHERE pair=? AND timeframe=? AND step_idx=? AND status='SETTLED' AND model_version=? ORDER BY id DESC LIMIT 60", (pair, tf, step, MODEL_VERSION)).fetchall()
-        # last12 تحوي الآن آخر 60 نتيجة؛ التراجع الحقيقي فقط (أقل من 40%) يستدعي إعادة تدريب
-        recent_acc = (sum(x[0] for x in last12) / len(last12)) if len(last12) >= 60 else 1.0
+        last12 = c.execute("SELECT hit FROM predictions WHERE pair=? AND timeframe=? AND step_idx=? AND status='SETTLED' AND model_version=? ORDER BY id DESC LIMIT 12", (pair, tf, step, MODEL_VERSION)).fetchall()
+        recent_acc = (sum(x[0] for x in last12) / len(last12)) if len(last12) >= 10 else 1.0
         prev_m = last_mistake_retrain.get((pair, tf, step), 0)
-        if time.time() - last_retrain_ts.get((pair, tf, step), 0) > RETRAIN_MIN_INTERVAL_SEC and recent_acc < 0.40:
+        if time.time() - last_retrain_ts.get((pair, tf, step), 0) > 600 and (mistakes - prev_m >= 6 or recent_acc < 0.50):
             last_mistake_retrain[(pair, tf, step)] = mistakes
             last_retrain_ts[(pair, tf, step)] = time.time()
             add_log(f"🔄 تصحيح ذاتي ({pair} | {tf}د ش{step}): أخطاء={mistakes}")
@@ -1784,15 +1582,6 @@ def settle_pending_predictions(raw, pair):
                         train_queue.put(pair_training_backlog[pair].pop(0))
     c.close()
 
-def _wilson_interval(hits, n, z=1.96):
-    if not n:
-        return None
-    p = hits / n
-    denom = 1 + z * z / n
-    centre = p + z * z / (2 * n)
-    adj = z * ((p * (1 - p) / n + z * z / (4 * n * n)) ** 0.5)
-    return [round(100 * (centre - adj) / denom, 1), round(100 * (centre + adj) / denom, 1)]
-
 def prediction_stats(pair):
     c = db_connect()
     row = c.execute("SELECT COUNT(*), SUM(CASE WHEN hit=1 THEN 1 ELSE 0 END), SUM(CASE WHEN hit=0 THEN 1 ELSE 0 END) FROM predictions WHERE pair=? AND status='SETTLED'", (pair,)).fetchone()
@@ -1802,7 +1591,7 @@ def prediction_stats(pair):
         for step in STEPS:
             r = c.execute("SELECT COUNT(*), SUM(CASE WHEN hit=1 THEN 1 ELSE 0 END) FROM predictions WHERE pair=? AND timeframe=? AND step_idx=? AND status='SETTLED'", (pair, tf, step)).fetchone()
             sc, hc = int(r[0] or 0), int(r[1] or 0)
-            by_tf_step[f"{tf}_{step}"] = {"settled": sc, "hits": hc, "hit_rate": (100.0 * hc / sc) if sc else None, "ci95": _wilson_interval(hc, sc)}
+            by_tf_step[f"{tf}_{step}"] = {"settled": sc, "hits": hc, "hit_rate": (100.0 * hc / sc) if sc else None}
     by_pair = []
     for p, cnt, hits in c.execute("SELECT pair, COUNT(*), SUM(CASE WHEN hit=1 THEN 1 ELSE 0 END) FROM predictions WHERE status='SETTLED' GROUP BY pair ORDER BY COUNT(*) DESC").fetchall():
         if p not in FOREX_PAIRS:
@@ -1814,8 +1603,6 @@ def prediction_stats(pair):
     return {
         "settled": settled, "hits": hits, "mistakes": mistakes,
         "hit_rate": (100.0 * hits / settled) if settled else None,
-        "hit_rate_ci95": _wilson_interval(hits, settled),
-        "breakeven_pct": round(BREAKEVEN_PCT, 2),
         "pending": int(pending or 0), "by_tf_step": by_tf_step, "by_pair": by_pair,
     }
 
@@ -1890,11 +1677,11 @@ def enqueue_training(raw, pair, force=False):
             training_record = training_summary.get(f"{tf}_{step}")
             dl_needs_training = (
                 TORCH_AVAILABLE
-                and tf_bar_count >= MIN_DL_TRAINING_ROWS + 210  # 200 شمعة إحماء للمؤشرات + هامش
+                and tf_bar_count >= MIN_DL_TRAINING_ROWS
                 and (
                     not training_record
-                    or training_record["dl_status"] == "pending"
-                    or (training_record["dl_status"] == "trained" and _load_dl(pair, tf, step) is None)
+                    or training_record["dl_status"] != "trained"
+                    or _load_dl(pair, tf, step) is None
                 )
             )
 
@@ -1909,12 +1696,8 @@ def enqueue_training(raw, pair, force=False):
                     previous_ts = int(model_path.stat().st_mtime) if model_path.exists() else 0
                     last_train_ts[k] = previous_ts
                 new_data = previous_ts is None or latest_ts - previous_ts >= RETRAIN_NEW_CANDLES * INTERVAL
-                training_record_missing = training_record is None
-                if training_record_missing:
-                    model_missing = True
-                    new_data = True
 
-                if not (force or new_data or dl_needs_training or model_missing or training_record_missing):
+                if not (force or new_data or dl_needs_training):
                     continue
 
                 training_jobs.add(k)
@@ -1936,6 +1719,8 @@ def enqueue_training(raw, pair, force=False):
             f"📚 أُضيفت {added} مهمة تدريب | "
             f"المهام النشطة أو المنتظرة={total_training_jobs}"
         )
+    else:
+        add_log("لا توجد مهام تدريب جديدة مطلوبة")
 
 
 def push_to_cloud(raw, pair, max_ts, gaps, status_text):
@@ -1943,32 +1728,8 @@ def push_to_cloud(raw, pair, max_ts, gaps, status_text):
         preds = list(pending_sheet_preds)
         pending_sheet_preds.clear()
         logs = list(logs_buffer)
-    with training_lock:
-        active_training_copy = active_training
-        queued_jobs = len(training_jobs)
-        pair_backlog_copy = sum(len(items) for items in pair_training_backlog.values())
     tail = [{"ts": int(r.ts), "close": float(r.close)} for r in raw.tail(50).itertuples()] if raw is not None and not raw.empty else []
     forecast = pair_forecasts.get(pair, {"ok": False, "note": "في انتظار أول توقع"})
-    forecast = dict(forecast) if isinstance(forecast, dict) else {"ok": False, "note": "توقع غير صالح"}
-    if not raw.empty:
-        latest_closed_ts = int(raw.iloc[-1]["ts"])
-        current_freshness_sec = max(
-            0,
-            int(time.time()) - (latest_closed_ts + INTERVAL),
-        )
-        forecast["latest_closed_ts"] = latest_closed_ts
-        forecast["freshness_sec"] = current_freshness_sec
-        if current_freshness_sec > LIVE_DATA_MAX_STALE_SEC:
-            forecast["ok"] = False
-            forecast["note"] = (
-                f"بيانات السوق متأخرة {current_freshness_sec // 60}د "
-                f"{current_freshness_sec % 60}ث"
-            )
-            status_text = (
-                f"بيانات السوق متأخرة: "
-                f"{current_freshness_sec // 60}د "
-                f"{current_freshness_sec % 60}ث"
-            )
     fc_send = {k: v for k, v in forecast.items() if k != "all_items"} if forecast and forecast.get("ok") else forecast
     cd_left = max(0, int(tg_cooldown_until.get(pair, 0) - time.time()))
     pair_runtime_states[pair] = {
@@ -1979,14 +1740,6 @@ def push_to_cloud(raw, pair, max_ts, gaps, status_text):
         "gaps": gaps,
         "forecast": fc_send,
         "stats": prediction_stats(pair),
-        "training_status": {
-            "active": (
-                f"{active_training_copy[0]} | {active_training_copy[1]}د ش{active_training_copy[2]}"
-                if active_training_copy else None
-            ),
-            "jobs": queued_jobs,
-            "backlog": pair_backlog_copy,
-        },
         "tg_status": {
             "info": tg_last_info.get(pair, "لم يتم الإرسال بعد"),
             "cooldown_sec": cd_left,
@@ -2081,7 +1834,6 @@ if __name__ == "__main__":
     initialized_pairs = set()
     last_forecast_key = {}
     last_settlement_key = {}
-    stale_fetch_cycles = {}
 
     # إرسال فوري للويب منذ الثانية الأولى حتى ترى الحالة الحية
     add_log("🚀 بدء تشغيل المحرك على GitHub Actions...")
@@ -2123,12 +1875,7 @@ if __name__ == "__main__":
                         active_pairs = clean_pairs
                         add_log(f"تحديث الأزواج النشطة: {', '.join(active_pairs)}")
                 if cmd.get("train_now"):
-                    requested_pair = cmd.get("pair")
-                    train_pairs = (
-                        [requested_pair] if requested_pair in active_pairs
-                        else list(active_pairs)
-                    )
-                    for pair in train_pairs:
+                    for pair in active_pairs:
                         enqueue_training(read_candles(c, pair), pair, force=True)
 
             if datetime.now(CAIRO_TZ).weekday() in (5, 6):
